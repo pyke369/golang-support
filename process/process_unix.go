@@ -11,12 +11,20 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/pyke369/golang-support/file"
 	"github.com/pyke369/golang-support/rcache"
 	"github.com/pyke369/golang-support/ustr"
 	"golang.org/x/sys/unix"
+)
+
+var (
+	envMatcher  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	userMatcher = regexp.MustCompile(`^(\d+)(?::(\d+))?$`)
 )
 
 func Self() string {
@@ -27,79 +35,152 @@ func Self() string {
 	return ""
 }
 
-func Exec(command string, params []string, extra ...map[string]any) (lines []string, err error) {
+func Exec(command string, params []string, extra ...map[string]any) (out []string, cmd *exec.Cmd, err error) {
 	var (
 		matcher *regexp.Regexp
 		content []byte
 	)
 
-	timeout, combined, options, capture, separator := 10*time.Second, false, 0, false, ""
 	if command = strings.TrimSpace(command); command == "" || !filepath.IsAbs(command) {
-		return nil, errors.New("process: invalid command")
+		return nil, nil, errors.New("process: invalid command")
 	}
 
+	background, timeout := false, 10*time.Second
 	if len(extra) > 0 {
+		if value, ok := extra[0]["background"].(bool); ok {
+			background = value
+		}
 		if value, ok := extra[0]["timeout"].(int); ok {
 			timeout = time.Duration(max(1, min(60, value))) * time.Second
 		}
-		if value, ok := extra[0]["combined"].(bool); ok {
-			combined = value
-		}
 	}
+	if background {
+		cmd = exec.Command(command, params...)
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, command, params...)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		cmd = exec.CommandContext(ctx, command, params...)
+	}
 	cmd.Env, cmd.WaitDelay, cmd.SysProcAttr = []string{}, time.Second, &unix.SysProcAttr{Setpgid: true}
 
+	combined, options, capture, separator := false, 0, false, ""
 	if len(extra) > 0 {
 		if value, ok := extra[0]["stdin"].(io.Reader); ok {
 			cmd.Stdin = value
 		}
-		if value, ok := extra[0]["environ"].(map[string]string); ok {
-			matcher := rcache.Get(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+		if value, ok := extra[0]["stdout"].(io.Writer); ok {
+			cmd.Stdout = value
+		}
+
+		if value, ok := extra[0]["stderr"].(io.Writer); ok {
+			cmd.Stderr = value
+		}
+
+		if value, ok := extra[0]["env"].(map[string]string); ok {
 			for key, value := range value {
-				if matcher.MatchString(key) && !strings.Contains(value, "\x00") {
-					cmd.Env = append(cmd.Env, key+"="+value)
+				if !envMatcher.MatchString(key) || strings.Contains(value, "\x00") {
+					return nil, nil, errors.New("process: invalid environment")
 				}
+				cmd.Env = append(cmd.Env, key+"="+value)
 			}
 		}
-		if value, ok := extra[0]["dir"].(string); ok && filepath.IsAbs(value) {
+
+		if value, ok := extra[0]["dir"].(string); ok {
+			value, err := file.Abs(value)
+			if err != nil {
+				return nil, nil, ustr.Wrap(err, "process")
+			}
+			info, err := os.Stat(value)
+			if err != nil {
+				return nil, nil, ustr.Wrap(err, "process")
+			}
+			if !info.IsDir() {
+				return nil, nil, errors.New("process: invalid directory")
+			}
 			cmd.Dir = value
 		}
+
+		if value, ok := extra[0]["wait"].(int); ok {
+			cmd.WaitDelay = time.Duration(max(1, min(10, value))) * time.Second
+		}
+
+		if value, ok := extra[0]["user"].(string); ok {
+			captures := userMatcher.FindStringSubmatch(value)
+			if captures == nil {
+				return nil, nil, errors.New("process: invalid user")
+			}
+			credential := &syscall.Credential{}
+			value, err := strconv.ParseUint(captures[1], 10, 32)
+			if err != nil {
+				return nil, nil, errors.New("process: invalid uid")
+			}
+			credential.Uid = uint32(value)
+			if captures[2] != "" {
+				value, err := strconv.ParseUint(captures[1], 10, 32)
+				if err != nil {
+					return nil, nil, errors.New("process: invalid gid")
+				}
+				credential.Gid = uint32(value)
+			}
+			cmd.SysProcAttr.Credential = credential
+		}
+
+		if value, ok := extra[0]["caps"].([]string); ok {
+			if err := capabilities(cmd, value); err != nil {
+				return nil, nil, ustr.Wrap(err, "process")
+			}
+		}
+
+		if value, ok := extra[0]["combined"].(bool); ok {
+			combined = value
+		}
+
 		if value, ok := extra[0]["options"].(string); ok {
 			options = ustr.Options(value)
 		}
+
 		if value, ok := extra[0]["match"].(string); ok {
-			matcher = rcache.Get(strings.TrimSpace(value))
+			matcher, err = rcache.Get(strings.TrimSpace(value))
+			if err != nil {
+				return nil, nil, ustr.Wrap(err, "process")
+			}
 			if value, ok := extra[0]["separator"].(string); ok {
 				capture, separator = true, value
 			}
 		}
 	}
 
-	if combined {
+	switch {
+	case background:
+		if err = cmd.Start(); err != nil {
+			return nil, nil, ustr.Wrap(err, "process")
+		}
+		return
+
+	case combined:
 		if content, err = cmd.CombinedOutput(); err != nil {
-			return nil, err
+			return nil, nil, ustr.Wrap(err, "process")
 		}
 
-	} else {
+	default:
 		if content, err = cmd.Output(); err != nil {
-			return nil, err
+			return nil, nil, ustr.Wrap(err, "process")
 		}
 	}
 
-	if options&ustr.OptionJSON != 0 {
+	if options&ustr.OptionJson != 0 {
 		var data any
 
 		if err := json.Unmarshal(content, &data); err != nil {
-			return nil, err
+			return nil, nil, ustr.Wrap(err, "process")
 		}
 		content, err := json.MarshalIndent(data, "", "  ")
 		if err != nil {
-			return nil, err
+			return nil, nil, ustr.Wrap(err, "process")
 		}
-		return strings.Split(string(content), "\n"), nil
+		return strings.Split(string(content), "\n"), nil, nil
 	}
 
 	for _, line := range strings.Split(strings.TrimRight(string(content), "\n"), "\n") {
@@ -116,11 +197,11 @@ func Exec(command string, params []string, extra ...map[string]any) (lines []str
 				line = strings.Join(captures[1:], separator)
 			}
 		}
-		lines = append(lines, line)
-		if len(lines) != 0 && options&ustr.OptionFirst != 0 {
-			return
+		out = append(out, line)
+		if len(out) != 0 && options&ustr.OptionFirst != 0 {
+			return out, nil, nil
 		}
 	}
 
-	return
+	return out, nil, nil
 }

@@ -3,13 +3,16 @@ package process
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/pyke369/golang-support/rcache"
+	"github.com/pyke369/golang-support/ustr"
 
 	"golang.org/x/sys/unix"
+	caps "kernel.org/pub/linux/libs/security/libcap/cap"
 )
 
 type TASK struct {
@@ -20,7 +23,11 @@ type TASK struct {
 }
 
 func Task(in string) (out []*TASK) {
-	matcher := rcache.Get(in)
+	matcher, err := rcache.Get(in)
+	if err != nil {
+		return
+	}
+
 	if entries, err := filepath.Glob("/proc/[0-9]*"); err == nil {
 		for _, entry := range entries {
 			if content, err := os.ReadFile(filepath.Join(entry, "cmdline")); err == nil && len(content) != 0 {
@@ -55,12 +62,32 @@ func Task(in string) (out []*TASK) {
 	return
 }
 
-func Affinity(pids, cores []int) {
+func Affinity(pids, cores []int) error {
 	set := unix.CPUSet{}
 	for _, core := range cores {
 		set.Set(core)
 	}
 	for _, pid := range pids {
-		unix.SchedSetaffinity(pid, &set)
+		if err := unix.SchedSetaffinity(pid, &set); err != nil {
+			return ustr.Wrap(err, "process")
+		}
 	}
+
+	return nil
+}
+
+func capabilities(cmd *exec.Cmd, names []string) error {
+	for _, name := range names {
+		name = strings.ToLower(name)
+		if !strings.HasPrefix(name, "cap_") {
+			name = "cap_" + name
+		}
+		value, err := caps.FromName(name)
+		if err != nil {
+			return err
+		}
+		cmd.SysProcAttr.AmbientCaps = append(cmd.SysProcAttr.AmbientCaps, uintptr(value))
+	}
+
+	return nil
 }
