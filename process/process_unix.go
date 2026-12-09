@@ -111,20 +111,25 @@ func Exec(command string, params []string, extra ...map[string]any) (out []strin
 			if captures == nil {
 				return nil, nil, errors.New("process: invalid user")
 			}
-			credential := &syscall.Credential{}
 			value, err := strconv.ParseUint(captures[1], 10, 32)
 			if err != nil {
 				return nil, nil, errors.New("process: invalid uid")
 			}
-			credential.Uid = uint32(value)
+			if user := int(value); user != os.Getuid() {
+				cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(user), Gid: uint32(os.Getgid())}
+			}
 			if captures[2] != "" {
-				value, err := strconv.ParseUint(captures[1], 10, 32)
+				value, err := strconv.ParseUint(captures[2], 10, 32)
 				if err != nil {
 					return nil, nil, errors.New("process: invalid gid")
 				}
-				credential.Gid = uint32(value)
+				if group := int(value); group != os.Getgid() {
+					if cmd.SysProcAttr.Credential == nil {
+						cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(os.Getuid())}
+					}
+					cmd.SysProcAttr.Credential.Gid = uint32(group)
+				}
 			}
-			cmd.SysProcAttr.Credential = credential
 		}
 
 		if value, ok := extra[0]["caps"].([]string); ok {
