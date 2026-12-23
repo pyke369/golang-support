@@ -104,7 +104,7 @@ func (l *Limiter) get(subject string) (out *entry) {
 			}
 		}
 
-		out = &entry{subject: subject, limiter: rate.NewLimiter(rate.Limit(l.limit), 1), active: time.Now()}
+		out = &entry{subject: subject, limiter: rate.NewLimiter(rate.Limit(l.limit), l.burst), active: time.Now()}
 		l.entries[subject] = l.lru.PushFront(out)
 	}
 
