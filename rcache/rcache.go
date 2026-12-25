@@ -4,7 +4,6 @@ import (
 	"container/list"
 	"errors"
 	"regexp"
-	"strings"
 	"sync"
 )
 
@@ -20,7 +19,7 @@ var (
 )
 
 func Get(expr string) (matcher *regexp.Regexp, err error) {
-	if expr = strings.TrimSpace(expr); len(expr) > 256 {
+	if len(expr) > 256 {
 		return nil, errors.New("rcache: expression too long")
 	}
 
@@ -36,7 +35,7 @@ func Get(expr string) (matcher *regexp.Regexp, err error) {
 	if err == nil {
 		mu.Lock()
 		if _, exists := cache[expr]; !exists {
-			if len(cache) >= 8<<10 {
+			if len(cache) >= 1<<10 {
 				if value := lru.Back(); value != nil {
 					if value := lru.Remove(value); value != nil {
 						delete(cache, value.(*entry).expr)

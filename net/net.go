@@ -3,6 +3,7 @@ package net
 import (
 	"net"
 	"net/netip"
+	"strings"
 )
 
 var (
@@ -42,6 +43,7 @@ func init() {
 		"::/128",
 		"::1/128",
 		"::/96",
+		"::ffff:0:0:0/96",
 		"64:ff9b::/96",
 		"64:ff9b:1::/48",
 		"100::/64",
@@ -75,6 +77,7 @@ func Address(in string) (out string) {
 	if host, _, err := net.SplitHostPort(in); err == nil {
 		out = host
 	}
+	out = strings.TrimRight(strings.TrimLeft(out, "["), "]")
 
 	return
 }
@@ -95,15 +98,22 @@ func Normalize(scheme, in string) (out string) {
 }
 
 func Loopback(in string) bool {
-	if addr := net.ParseIP(Address(in)); addr != nil {
+	in = Address(in)
+	if addr, err := netip.ParseAddr(in); err == nil {
 		return addr.IsLoopback()
+	}
+	if in == "localhost" {
+		return true
 	}
 
 	return false
 }
 
 func Reserved(in netip.Addr) bool {
-	in = in.Unmap()
+	if in = in.Unmap().WithZone(""); !in.IsValid() {
+		return true
+	}
+
 	if in.Is4() {
 		for _, prefix := range reservedV4 {
 			if prefix.Contains(in) {

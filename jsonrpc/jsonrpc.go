@@ -71,7 +71,7 @@ type TRANSPORT func([]byte, any) ([]byte, error)
 type REQUEST struct {
 	JSONRPC string
 	Id      any
-	Method  string
+	Method  string `json:"method"`
 	Params  any
 }
 
@@ -123,7 +123,7 @@ func DefaultTransport(in []byte, tcontext any) (out []byte, err error) {
 	}
 	options.Timeout = min(60*time.Second, max(100*time.Millisecond, options.Timeout))
 	if options.Transport == nil {
-		options.Transport = httpDefaultTransport.Clone()
+		options.Transport = httpDefaultTransport
 	}
 	if options.Tracer != nil {
 		if info, err := options.Tracer.Stat(); err == nil {
@@ -144,6 +144,8 @@ func DefaultTransport(in []byte, tcontext any) (out []byte, err error) {
 		}
 		request.Header.Set("Content-Type", "application/json")
 		if options.Tracer != nil {
+			// the whole request (incl. body) is passed verbatim to the tracer Write() function (when provided),
+			// with potential sensitive information: it should not be directly wired to production logs.
 			if content, err := httputil.DumpRequestOut(request, true); err == nil {
 				if options.Colorize {
 					content = append([]byte("\x1b[32m▶\x1b[m "), bytes.ReplaceAll(content, []byte("\n"), []byte("\n\x1b[32m▶\x1b[m "))...)
@@ -165,6 +167,8 @@ func DefaultTransport(in []byte, tcontext any) (out []byte, err error) {
 		}
 		if response, err := client.Do(request); err == nil {
 			if options.Tracer != nil {
+				// the whole response (excl. body) is passed verbatim to the tracer Write() function (when provided),
+				// with potential sensitive information: it should not be directly wired to production logs.
 				if content, err := httputil.DumpResponse(response, false); err == nil {
 					if options.Colorize {
 						content = append([]byte("\x1b[31m◀\x1b[m "), bytes.ReplaceAll(content, []byte("\n"), []byte("\n\x1b[31m◀\x1b[m "))...)
@@ -359,23 +363,30 @@ func Handle(in []byte, routes map[string]*ROUTE, extra ...any) (out []byte) {
 				fatal = &RESPONSE{Error: &ERROR{Code: INVALID_REQUEST_CODE, Message: INVALID_REQUEST_MESSAGE}}
 
 			} else {
-				ids, running, sink := map[any]struct{}{}, 0, make(chan *RESPONSE, len(requests))
+				accepted, ids, running, sink := make([]REQUEST, 0, len(requests)), map[any]struct{}{}, 0, make(chan *RESPONSE, len(requests))
 				for _, request := range requests {
-					_, ok1 := request.Id.(string)
-					_, ok2 := request.Id.(float64)
-					if request.JSONRPC != "2.0" || request.Method == "" || (request.Id != nil && !ok1 && !ok2) {
-						if request.Id != nil && (ok1 || ok2) {
+					switch request.Id.(type) {
+					case nil, string, float64:
+
+					default:
+						continue
+					}
+					if request.JSONRPC != "2.0" || request.Method == "" {
+						if request.Id != nil {
 							responses[request.Id] = &RESPONSE{Id: request.Id, Error: &ERROR{Code: INVALID_REQUEST_CODE, Message: INVALID_REQUEST_MESSAGE}}
 						}
 						continue
 					}
 					if request.Id != nil {
-						if _, exists := ids[request.Id]; exists {
+						if _, exists := ids[request.Id]; exists && fatal == nil {
 							fatal = &RESPONSE{Error: &ERROR{Code: INVALID_REQUEST_CODE, Message: INVALID_REQUEST_MESSAGE}}
+							break
 						}
 						ids[request.Id] = struct{}{}
 					}
+					accepted = append(accepted, request)
 				}
+				requests = accepted
 				if fatal == nil {
 					for _, request := range requests {
 						if _, exists := responses[request.Id]; exists {
@@ -1002,5 +1013,5 @@ func DurationBounds(in string, fallback, lowest, highest float64) (out time.Dura
 		value = fallback
 	}
 
-	return time.Duration(max(min(value, min(highest, float64(math.MaxInt64/int64(time.Second)))), max(0, lowest))) * time.Second
+	return time.Duration(max(min(value, min(highest, float64(math.MaxInt64/int64(time.Second)))), max(0, lowest)) * float64(time.Second))
 }

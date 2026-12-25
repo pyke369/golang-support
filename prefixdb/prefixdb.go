@@ -779,7 +779,8 @@ func (d *PrefixDB) rstring(index int) string {
 	} else {
 		end = d.Strings[0] - (count * width)
 	}
-	if start < 0 || end < start || offset+(count*width)+end > len(d.data) {
+	base := offset + count*width
+	if start < 0 || end < start || end > len(d.data)-base {
 		return ""
 	}
 
@@ -829,7 +830,8 @@ func (d *PrefixDB) rcluster(index int, pairs map[string]any) {
 	} else {
 		end = d.Clusters[0] - (count * width)
 	}
-	if start < 0 || end < start || offset+(count*width)+end > len(d.data) {
+	base := offset + count*width
+	if start < 0 || end < start || end > len(d.data)-base {
 		return
 	}
 	start += offset + (count * width)

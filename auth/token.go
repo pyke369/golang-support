@@ -260,7 +260,8 @@ func TokenDecode(token string, keys map[Alg]any, claims map[string]any, extra ..
 	}
 	pass, input := false, []byte(parts[0]+"."+parts[1])
 	if alg == AlgHS256 {
-		if len(key) >= 32 && !strings.HasPrefix(key, "-----BEGIN") {
+		_, ok := PasswordEntropy(key)
+		if ok && len(key) >= 32 && !strings.HasPrefix(key, "-----BEGIN") {
 			signature := hmac.New(sha256.New, []byte(key))
 			signature.Write(input)
 			if hmac.Equal(signature.Sum(nil), decoded) {
@@ -337,7 +338,11 @@ func TokenDecode(token string, keys map[Alg]any, claims map[string]any, extra ..
 	if exp <= iat || exp-iat > 3600*24*365 {
 		return nil, errors.New("auth: invalid exp claim")
 	}
-	if value := j.Integer(rclaims["nbf"]); value != 0 {
+	if _, exists := rclaims["nbf"]; exists {
+		value := j.Integer(rclaims["nbf"])
+		if value == 0 {
+			return nil, errors.New("auth: invalid nbf")
+		}
 		if time.Now().Add(skew).Before(time.Unix(value, 0)) {
 			return nil, errors.New("auth: not yet valid")
 		}

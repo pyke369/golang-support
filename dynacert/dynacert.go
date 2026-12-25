@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,7 +23,7 @@ type cert struct {
 	private  string
 	match    string
 	matcher  *regexp.Regexp
-	modified int64
+	modified atomic.Int64
 	cert     atomic.Pointer[tls.Certificate]
 }
 
@@ -38,25 +39,51 @@ var (
 	sniMatcher = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)
 )
 
-func load(public, private string) *tls.Certificate {
-	if info, err := os.Stat(private); err != nil || info.Mode()&0o077 != 0 {
-		return nil
+func load(public, private string) (cert *tls.Certificate, err error) {
+	info, err := os.Stat(filepath.Dir(private))
+	if err != nil {
+		return nil, ustr.Wrap(err, "dynacert")
 	}
-	if info, err := os.Stat(filepath.Dir(private)); err != nil || info.Mode()&0o077 != 0 {
-		return nil
+	if info.Mode()&0o077 != 0 {
+		return nil, errors.New("dynacert: invalid key directory mode")
 	}
 
-	cert, err := tls.LoadX509KeyPair(public, private)
+	handle, err := os.Open(private)
 	if err != nil {
-		return nil
+		return nil, ustr.Wrap(err, "dynacert")
 	}
-	if cert.Leaf == nil && len(cert.Certificate) > 0 {
-		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
-			cert.Leaf = leaf
+	defer handle.Close()
+	info, err = handle.Stat()
+	if err != nil {
+		return nil, ustr.Wrap(err, "dynacert")
+	}
+	if info.Mode()&0o077 != 0 {
+		return nil, errors.New("dynacert: invalid key file mode")
+	}
+	pkey, err := io.ReadAll(handle)
+	if err != nil {
+		return nil, ustr.Wrap(err, "dynacert")
+	}
+
+	pcert, err := os.ReadFile(public)
+	if err != nil {
+		return nil, ustr.Wrap(err, "dynacert")
+	}
+
+	value, err := tls.X509KeyPair(pcert, pkey)
+	if err != nil {
+		return nil, err
+	}
+	if len(value.Certificate) == 0 {
+		return nil, errors.New("dynacert: empty certificate")
+	}
+	if value.Leaf == nil && len(value.Certificate) > 0 {
+		if leaf, err := x509.ParseCertificate(value.Certificate[0]); err == nil {
+			value.Leaf = leaf
 		}
 	}
 
-	return &cert
+	return &value, nil
 }
 
 func New() (d *dynacert) {
@@ -79,17 +106,12 @@ func New() (d *dynacert) {
 			for _, entry := range certs {
 				if entry.public != "" && entry.private != "" {
 					if info, err := os.Stat(entry.public); err == nil {
-						if info.ModTime().UnixNano() != atomic.LoadInt64(&entry.modified) {
-							if cert := load(entry.public, entry.private); cert != nil {
-								atomic.StoreInt64(&entry.modified, info.ModTime().UnixNano())
-								entry.cert.Store(cert)
+						if info.ModTime().UnixNano() != entry.modified.Load() {
+							if loaded, err := load(entry.public, entry.private); err == nil {
+								entry.modified.Store(info.ModTime().UnixNano())
+								entry.cert.Store(loaded)
 							}
 						}
-					}
-				}
-				if value := entry.cert.Load(); value != nil && value.Leaf != nil {
-					if time.Now().Before(value.Leaf.NotBefore) || time.Now().After(value.Leaf.NotAfter) {
-						entry.cert.Store(nil)
 					}
 				}
 			}
@@ -117,10 +139,11 @@ func (d *dynacert) add(match, public, private string, certificate *tls.Certifica
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	match, public, private = strings.TrimSpace(strings.ToLower(match)), filepath.Clean(public), filepath.Clean(private)
+	match, public, private = strings.TrimSpace(match), filepath.Clean(public), filepath.Clean(private)
 	if match == "" || match == "*" {
 		match = "*"
 	}
+
 	// ~ match patterns are raw regexps and dots should be escaped
 	if strings.HasPrefix(match, "~") {
 		rmatch := strings.TrimSpace(strings.TrimPrefix(match, "~"))
@@ -131,6 +154,9 @@ func (d *dynacert) add(match, public, private string, certificate *tls.Certifica
 		if err != nil {
 			return ustr.Wrap(err, "dynacert")
 		}
+
+	} else {
+		match = strings.ToLower(match)
 	}
 
 	exists := -1
@@ -144,27 +170,33 @@ func (d *dynacert) add(match, public, private string, certificate *tls.Certifica
 	if certificate == nil {
 		if exists >= 0 {
 			if d.certs[exists].public != public || d.certs[exists].private != private {
-				d.certs[exists] = &cert{public: public, private: private, match: match, matcher: matcher}
-				if cert := load(public, private); cert != nil {
-					d.certs[exists].cert.Store(cert)
+				if loaded, err := load(public, private); err == nil {
+					d.certs[exists] = &cert{public: public, private: private, match: match, matcher: matcher}
+					d.certs[exists].cert.Store(loaded)
+
+				} else {
+					return err
 				}
 			}
 
 		} else {
 			add := &cert{public: public, private: private, match: match, matcher: matcher}
-			if cert := load(public, private); cert != nil {
-				add.cert.Store(cert)
+			if loaded, err := load(public, private); err == nil {
+				add.cert.Store(loaded)
+
+			} else {
+				return err
 			}
 			d.certs = append(d.certs, add)
 		}
 
 	} else {
+		value := &cert{match: match, matcher: matcher}
+		value.cert.Store(certificate)
 		if exists >= 0 {
-			d.certs[exists].cert.Store(certificate)
+			d.certs[exists] = value
 
 		} else {
-			value := &cert{match: match, matcher: matcher}
-			value.cert.Store(certificate)
 			d.certs = append(d.certs, value)
 		}
 	}
@@ -262,6 +294,17 @@ func (d *dynacert) MatchCertificate(name string) error {
 func (d *dynacert) TLSConfig(in ...*tls.Config) (out *tls.Config) {
 	if len(in) > 0 && in[0] != nil {
 		out = in[0].Clone()
+		out.Certificates, out.MaxVersion = nil, 0
+		if gcfc := out.GetConfigForClient; gcfc != nil {
+			out.GetConfigForClient = func(hello *tls.ClientHelloInfo) (config *tls.Config, err error) {
+				config, err = gcfc(hello)
+				if err == nil && config != nil {
+					config = config.Clone()
+					config.Certificates, config.MinVersion, config.MaxVersion, config.GetCertificate = nil, tls.VersionTLS13, 0, d.GetCertificate
+				}
+				return
+			}
+		}
 
 	} else {
 		out = &tls.Config{}

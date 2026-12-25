@@ -303,6 +303,9 @@ func Password(in string, values []string) (entry string, err error) {
 	if len(login) > 64 {
 		return "", errors.New("auth: login is too long")
 	}
+	if len(values) > 1<<10 {
+		return "", errors.New("auth: too many values")
+	}
 
 	select {
 	case accept <- struct{}{}:
@@ -315,13 +318,17 @@ func Password(in string, values []string) (entry string, err error) {
 	defer func() {
 		<-accept
 		if !kdf {
-			if elapsed := time.Since(start); elapsed < 350*time.Millisecond {
-				time.Sleep(time.Duration(350+uhash.RandInt(50))*time.Millisecond - elapsed)
+			_ = bc.CompareHashAndPassword([]byte("$2a$12$tnojqzwsUO4S6hKZ9Nu8UuEKQe9ASdF6WO4A0TYCYOcTouWsLJ24W"), []byte(password))
+		}
+		if err != nil {
+			floor := 500 * time.Millisecond
+			if wait := floor - time.Since(start); wait > 0 {
+				time.Sleep(wait)
 			}
 		}
 	}()
 
-	for _, value := range values[:min(1000, len(values))] {
+	for _, value := range values {
 		parts := strings.Split(value, ":")
 		if len(parts) < 2 {
 			continue
@@ -330,8 +337,12 @@ func Password(in string, values []string) (entry string, err error) {
 		if len(parts[0]) > 64 {
 			continue
 		}
-		lhash, chash, check := uhash.Sum256([]byte(login)), uhash.Sum256([]byte(parts[0])), parts[1]
-		if subtle.ConstantTimeCompare(lhash[:], chash[:]) == 0 || check == "!" || check == "*" {
+		check := parts[1]
+		if check == "!" || check == "*" {
+			continue
+		}
+		lhash, chash := uhash.Sum256([]byte(login)), uhash.Sum256([]byte(parts[0]))
+		if subtle.ConstantTimeCompare(lhash[:], chash[:]) == 0 {
 			continue
 		}
 		parts[1] = "*"
@@ -352,8 +363,8 @@ func Password(in string, values []string) (entry string, err error) {
 					rounds, salt = value, parts[3]
 				}
 				if rounds >= 100000 && rounds <= 200000 {
-					kdf = true
 					if encrypted, err := crypt512(password, salt, rounds); err == nil {
+						kdf = true
 						if subtle.ConstantTimeCompare([]byte(encrypted), []byte(check)) == 1 {
 							return entry, nil
 						}
@@ -371,8 +382,8 @@ func Password(in string, values []string) (entry string, err error) {
 					}
 					if iter <= 1000000 && ((hash == 256 && iter >= 600000) || (hash == 512 && iter >= 210000)) {
 						if value, err := base64.RawStdEncoding.DecodeString(parts[4]); err == nil && len(value) >= 16 && len(value) <= 64 {
-							kdf = true
 							if encrypted, err := pbkdf2(password, parts[3], hash, iter, len(value)); err == nil {
+								kdf = true
 								if subtle.ConstantTimeCompare([]byte(encrypted), []byte(check)) == 1 {
 									return entry, nil
 								}
@@ -388,7 +399,7 @@ func Password(in string, values []string) (entry string, err error) {
 				if len(password) > 72 {
 					continue
 				}
-				if cost, err := bc.Cost([]byte(check)); err == nil && cost >= 10 && cost <= 15 {
+				if cost, err := bc.Cost([]byte(check)); err == nil && cost >= 10 && cost <= 12 {
 					kdf = true
 					if bc.CompareHashAndPassword([]byte(check), []byte(password)) == nil {
 						return entry, nil
@@ -431,16 +442,14 @@ func Password(in string, values []string) (entry string, err error) {
 			}
 		}
 
-		if kdf {
-			break
-		}
+		break
 	}
 
 	return "", errors.New("invalid credentials")
 }
 
 func PasswordFile(in, path string) (entry string, err error) {
-	lines, err := file.Read(path, map[string]any{"options": "empty comment trim"})
+	lines, err := file.Read(path, map[string]any{"mode": 0o077, "options": "empty comment trim"})
 	if err != nil {
 		return "", err
 	}

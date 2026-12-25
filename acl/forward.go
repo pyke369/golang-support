@@ -11,7 +11,15 @@ func Forward(remote, forward string, trusted []string) (out string, err error) {
 	if forward = strings.TrimSpace(forward); forward == "" {
 		return remote, nil
 	}
-	if pass, err := CIDR(remote, trusted); err != nil || !pass {
+	host, port := remote, ""
+	if value1, value2, err := net.SplitHostPort(remote); err == nil {
+		host, port = value1, value2
+	}
+	pass, err := CIDR(host, trusted)
+	if err != nil {
+		return "", err
+	}
+	if !pass {
 		return remote, nil
 	}
 
@@ -21,19 +29,29 @@ func Forward(remote, forward string, trusted []string) (out string, err error) {
 	}
 	for index := len(values) - 1; index >= 0; index-- {
 		value := strings.TrimSpace(values[index])
-		if _, err := netip.ParseAddr(value); err != nil {
+		if addr, err := netip.ParseAddr(value); err != nil {
 			return "", errors.New("acl: malformed forward")
+
+		} else {
+			value = addr.Unmap().WithZone("").String()
 		}
-		if pass, err := CIDR(value, trusted); err != nil || !pass {
+		pass, err := CIDR(value, trusted)
+		if err != nil {
+			return "", err
+		}
+		if !pass {
 			out = value
 			break
+
+		} else if index == 0 {
+			out = value
 		}
 	}
 
 	if out == "" {
 		out = remote
 
-	} else if _, port, err := net.SplitHostPort(remote); err == nil {
+	} else if port != "" {
 		out = net.JoinHostPort(out, port)
 	}
 

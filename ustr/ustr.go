@@ -223,7 +223,7 @@ func Truncate(in string, length int, ellipsis ...bool) (out string) {
 	out = strings.TrimSpace(in[:end])
 
 	if end < len(in) && len(ellipsis) != 0 && ellipsis[0] {
-		out += "..."
+		out += "…"
 	}
 
 	return
@@ -358,6 +358,9 @@ func Range(in string, extra ...int) (out []int) {
 					budget--
 					if (lower < 0 || (lower >= 0 && index >= lower)) && (upper < 0 || (upper >= 0 && index <= upper)) {
 						list[index] = struct{}{}
+					}
+					if index == end || len(list) >= count {
+						break
 					}
 				}
 			}
@@ -519,6 +522,9 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 	if nwday == 0 {
 		nwday = 7
 	}
+	value, _ := base.ISOWeek()
+	iyear := uint64(value)
+	zone, offset := base.Zone()
 
 	for index := 0; index < length; index++ {
 		switch layout[index] {
@@ -585,8 +591,12 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 					}
 					out = strconv.AppendUint(out, year, 10)
 
-				case 'C': // TODO remove Int()
-					out = append(out, Int(base.Year()/100, 2)...)
+				case 'C':
+					century := int64(max(0, base.Year()) / 100)
+					if century < 10 {
+						out = append(out, '0')
+					}
+					out = strconv.AppendInt(out, century, 10)
 
 				case 'd', 'e':
 					if day < 10 {
@@ -600,7 +610,25 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 					out = strconv.AppendUint(out, day, 10)
 
 				case 'D':
-					out = append(out, base.Format("01/02/06")...)
+					if month < 10 {
+						out = append(out, '0')
+					}
+					out = strconv.AppendUint(out, month, 10)
+					if day < 10 {
+						out = append(out, '/', '0')
+
+					} else {
+						out = append(out, '/')
+					}
+					out = strconv.AppendUint(out, day, 10)
+					value := year % 100
+					if value < 10 {
+						out = append(out, '/', '0')
+
+					} else {
+						out = append(out, '/')
+					}
+					out = strconv.AppendUint(out, value, 10)
 
 				case 'F':
 					switch {
@@ -629,13 +657,25 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 					}
 					out = strconv.AppendUint(out, day, 10)
 
-				case 'g': // TODO remove ISOWeek()
-					year, _ := base.ISOWeek()
-					out = append(out, Int(year%100, 2)...)
+				case 'g':
+					value := iyear % 100
+					if value < 10 {
+						out = append(out, '0')
+					}
+					out = strconv.AppendUint(out, value, 10)
 
-				case 'G': // TODO remove ISOWeek()
-					year, _ := base.ISOWeek()
-					out = append(out, Int(year, 4)...)
+				case 'G':
+					switch {
+					case iyear < 10:
+						out = append(out, '0', '0', '0')
+
+					case iyear < 100:
+						out = append(out, '0', '0')
+
+					case iyear < 1000:
+						out = append(out, '0')
+					}
+					out = strconv.AppendUint(out, iyear, 10)
 
 				case 'H', 'k':
 					if hour < 10 {
@@ -665,8 +705,15 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 						out = strconv.AppendUint(out, value, 10)
 					}
 
-				case 'j': // TODO remove Format()
-					out = append(out, base.Format("002")...)
+				case 'j':
+					switch {
+					case yday < 10:
+						out = append(out, '0', '0')
+
+					case yday < 100:
+						out = append(out, '0')
+					}
+					out = strconv.AppendUint(out, yday, 10)
 
 				case 'm':
 					if month < 10 {
@@ -699,8 +746,37 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 						out = append(out, 'p', 'm')
 					}
 
-				case 'r': // TODO remove Format()
-					out = append(out, base.Format("03:04:05 PM")...)
+				case 'r':
+					if hour == 0 || hour == 12 {
+						out = append(out, '1', '2')
+
+					} else {
+						value := hour % 12
+						if value < 10 {
+							out = append(out, '0')
+						}
+						out = strconv.AppendUint(out, value, 10)
+					}
+					if minute < 10 {
+						out = append(out, ':', '0')
+
+					} else {
+						out = append(out, ':')
+					}
+					out = strconv.AppendUint(out, minute, 10)
+					if second < 10 {
+						out = append(out, ':', '0')
+
+					} else {
+						out = append(out, ':')
+					}
+					out = strconv.AppendUint(out, second, 10)
+					if hour < 12 {
+						out = append(out, ' ', 'A', 'M')
+
+					} else {
+						out = append(out, ' ', 'P', 'M')
+					}
 
 				case 'R':
 					if hour < 10 {
@@ -813,7 +889,6 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 					out = strconv.AppendUint(out, year, 10)
 
 				case 'z':
-					_, offset := base.Zone()
 					if offset >= 0 {
 						out = append(out, '+')
 
@@ -834,11 +909,56 @@ func Strftime(layout string, base time.Time, extra ...[]byte) (out STRFTIME) {
 					out = strconv.AppendUint(out, uint64(value), 10)
 
 				case 'Z':
-					zone, _ := base.Zone()
 					out = append(out, zone...)
 
-				case '+': // TODO remove Format()
-					out = append(out, base.Format(time.UnixDate)...)
+				case '+':
+					out = append(out, days[nwday][:3]...)
+					out = append(out, ' ')
+					out = append(out, months[month][:3]...)
+					if day < 10 {
+						out = append(out, ' ', ' ')
+
+					} else {
+						out = append(out, ' ')
+					}
+					out = strconv.AppendUint(out, day, 10)
+					if hour < 10 {
+						out = append(out, ' ', '0')
+
+					} else {
+						out = append(out, ' ')
+					}
+					out = strconv.AppendUint(out, hour, 10)
+					if minute < 10 {
+						out = append(out, ':', '0')
+
+					} else {
+						out = append(out, ':')
+					}
+					out = strconv.AppendUint(out, minute, 10)
+					if second < 10 {
+						out = append(out, ':', '0')
+
+					} else {
+						out = append(out, ':')
+					}
+					out = strconv.AppendUint(out, second, 10)
+					out = append(out, ' ')
+					out = append(out, zone...)
+					switch {
+					case year < 10:
+						out = append(out, ' ', '0', '0', '0')
+
+					case year < 100:
+						out = append(out, ' ', '0', '0')
+
+					case year < 1000:
+						out = append(out, ' ', '0')
+
+					default:
+						out = append(out, ' ')
+					}
+					out = strconv.AppendUint(out, year, 10)
 
 				case '=':
 					millisecond := uint64(base.Nanosecond() / 1000000)
