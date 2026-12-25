@@ -15,8 +15,9 @@ func CIDR(in string, values []string) (pass bool, err error) {
 	if err != nil {
 		return false, err
 	}
-
 	remote = remote.Unmap().WithZone("")
+
+	prefixes := []netip.Prefix{}
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		if _, err := netip.ParsePrefix(value); err != nil {
@@ -34,7 +35,6 @@ func CIDR(in string, values []string) (pass bool, err error) {
 		if err != nil {
 			return false, err
 		}
-
 		if prefix.Addr().Is4In6() {
 			if bits := prefix.Bits(); bits >= 96 {
 				if value, err := netip.ParsePrefix(prefix.Addr().Unmap().String() + "/" + strconv.Itoa(bits-96)); err == nil {
@@ -42,6 +42,11 @@ func CIDR(in string, values []string) (pass bool, err error) {
 				}
 			}
 		}
+		prefixes = append(prefixes, prefix)
+
+	}
+
+	for _, prefix := range prefixes {
 		if prefix.Contains(remote) {
 			return true, nil
 		}

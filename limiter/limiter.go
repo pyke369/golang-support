@@ -144,7 +144,7 @@ func (l *Limiter) Wait(subject string, extra ...time.Duration) bool {
 	if e == nil {
 		return false
 	}
-	timeout := 30 * time.Second
+	timeout := 10 * time.Second
 	if len(extra) != 0 && extra[0] > 0 && extra[0] <= 30*time.Second {
 		timeout = extra[0]
 	}

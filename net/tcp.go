@@ -84,89 +84,91 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 				c.Close()
 				return 0, net.ErrClosed
 			}
-			if b[12] == 0x21 && !c.options.Proxy(c, ProxyValidatePeer) {
+			if !c.options.Proxy(c, ProxyValidatePeer) {
 				c.Close()
 				return 0, net.ErrClosed
 			}
 
-			switch {
-			case b[13] == 0x11 && offset <= size-12: // ipv4
-				c.remote.Store(&TCPAddr{
-					addr: net.IPv4(b[offset], b[offset+1], b[offset+2], b[offset+3]).String(),
-					port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+8:]))),
-				})
-				c.local.Store(&TCPAddr{
-					addr: net.IPv4(b[offset+4], b[offset+5], b[offset+6], b[offset+7]).String(),
-					port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+10:]))),
-				})
-				offset += 12
+			if b[12] == 0x21 {
+				switch {
+				case b[13] == 0x11 && offset <= size-12: // ipv4
+					c.remote.Store(&TCPAddr{
+						addr: net.IPv4(b[offset], b[offset+1], b[offset+2], b[offset+3]).String(),
+						port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+8:]))),
+					})
+					c.local.Store(&TCPAddr{
+						addr: net.IPv4(b[offset+4], b[offset+5], b[offset+6], b[offset+7]).String(),
+						port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+10:]))),
+					})
+					offset += 12
 
-			case b[13] == 0x21 && offset <= size-36: // ipv6
-				c.remote.Store(&TCPAddr{
-					addr: net.IP(b[offset : offset+16]).String(),
-					port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+32:]))),
-				})
-				c.local.Store(&TCPAddr{
-					addr: net.IP(b[offset+16 : offset+32]).String(),
-					port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+34:]))),
-				})
-				offset += 36
+				case b[13] == 0x21 && offset <= size-36: // ipv6
+					c.remote.Store(&TCPAddr{
+						addr: net.IP(b[offset : offset+16]).String(),
+						port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+32:]))),
+					})
+					c.local.Store(&TCPAddr{
+						addr: net.IP(b[offset+16 : offset+32]).String(),
+						port: ustr.Int(int(binary.BigEndian.Uint16(b[offset+34:]))),
+					})
+					offset += 36
 
-			default:
-				c.Close()
-				return 0, net.ErrClosed
-			}
-			if !c.options.Proxy(c, ProxyValidateAddresses) {
-				c.Close()
-				return 0, net.ErrClosed
-			}
-
-			var attrs map[int][]byte
-
-			for offset <= size-3 { // tlvs
-				if offset+3 > size {
+				default:
 					c.Close()
 					return 0, net.ErrClosed
 				}
-				key, length := int(b[offset]), int(binary.BigEndian.Uint16(b[offset+1:]))
-				if offset+3+length > size {
+				if !c.options.Proxy(c, ProxyValidateAddresses) {
 					c.Close()
 					return 0, net.ErrClosed
 				}
-				if key != 4 { // NOOP
-					if attrs == nil {
-						attrs = map[int][]byte{}
-					}
-					value := make([]byte, length)
-					copy(value, b[offset+3:offset+3+length])
-					attrs[key] = value
-					if key == 3 { // CRC32C
-						if length != 4 {
-							c.Close()
-							return 0, net.ErrClosed
-						}
-						copy(b[offset+3:], []byte{0, 0, 0, 0})
-					}
-				}
-				offset += 3 + length
-			}
-			if attrs != nil {
-				if value, exists := attrs[3]; exists && len(value) == 4 { // CRC32C
-					delete(attrs, 3)
-					if uhash.Sum32(b[:size]) != binary.BigEndian.Uint32(value) {
-						c.remote.Store(nil)
-						c.local.Store(nil)
-						attrs = nil
+
+				var attrs map[int][]byte
+
+				for offset <= size-3 { // tlvs
+					if offset+3 > size {
 						c.Close()
 						return 0, net.ErrClosed
 					}
+					key, length := int(b[offset]), int(binary.BigEndian.Uint16(b[offset+1:]))
+					if offset+3+length > size {
+						c.Close()
+						return 0, net.ErrClosed
+					}
+					if key != 4 { // NOOP
+						if attrs == nil {
+							attrs = map[int][]byte{}
+						}
+						value := make([]byte, length)
+						copy(value, b[offset+3:offset+3+length])
+						attrs[key] = value
+						if key == 3 { // CRC32C
+							if length != 4 {
+								c.Close()
+								return 0, net.ErrClosed
+							}
+							copy(b[offset+3:], []byte{0, 0, 0, 0})
+						}
+					}
+					offset += 3 + length
 				}
-				c.attrs.Store(&attrs)
-			}
+				if attrs != nil {
+					if value, exists := attrs[3]; exists && len(value) == 4 { // CRC32C
+						delete(attrs, 3)
+						if uhash.Sum32(b[:size]) != binary.BigEndian.Uint32(value) {
+							c.remote.Store(nil)
+							c.local.Store(nil)
+							attrs = nil
+							c.Close()
+							return 0, net.ErrClosed
+						}
+					}
+					c.attrs.Store(&attrs)
+				}
 
-			if !c.options.Proxy(c, ProxyValidateAttributes) {
-				c.Close()
-				return 0, net.ErrClosed
+				if !c.options.Proxy(c, ProxyValidateAttributes) {
+					c.Close()
+					return 0, net.ErrClosed
+				}
 			}
 
 			if n > size {
@@ -204,7 +206,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 										}
 										key, length := int(binary.BigEndian.Uint16(b[offset:])), int(binary.BigEndian.Uint16(b[offset+2:]))
 										if key == 0x0000 { // SNI
-											if length < 5 || offset+4+length >= end {
+											if length < 5 || offset+4+length > end {
 												break
 											}
 											sni := b[offset+4 : offset+4+length]
@@ -216,10 +218,11 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 												c.Close()
 												return 0, net.ErrClosed
 											}
-											if c.options.TLS(c, name, b[:n]) {
-												c.hijacked.Store(true)
+											c.hijacked.Store(true)
+											if c.options.TLS(c, name, bytes.Clone(b[:n])) {
 												return 0, net.ErrClosed
 											}
+											c.hijacked.Store(false)
 											break
 										}
 										offset += 4 + length
@@ -358,11 +361,17 @@ func NewTCPListener(network, address string, extra ...*TCPOptions) (listener *TC
 	if err != nil {
 		return nil, err
 	}
-
-	listener = &TCPListener{options: options, listener: clistener.(*net.TCPListener), closed: make(chan struct{})}
-	if options.MaxConn > 0 && options.MaxConn < 4<<10 {
-		listener.accept = make(chan struct{}, options.MaxConn)
+	tlistener, ok := clistener.(*net.TCPListener)
+	if !ok {
+		return nil, errors.New("invalid listener")
 	}
+
+	listener = &TCPListener{options: options, listener: tlistener, closed: make(chan struct{})}
+	maxconn := options.MaxConn
+	if maxconn <= 0 {
+		maxconn = 4 << 10
+	}
+	listener.accept = make(chan struct{}, min(4<<10, maxconn))
 
 	return
 }
@@ -396,6 +405,7 @@ func (l *TCPListener) Accept() (net.Conn, error) {
 		}
 		return nil, err
 	}
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 30 * time.Second, Interval: 10 * time.Second, Count: 3})
 	if l.options != nil {
 		if l.options.ReadBuffer > 0 {

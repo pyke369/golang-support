@@ -99,12 +99,24 @@ func init() {
 func Dial(endpoint, origin string, config *Config) (ws *Socket, err error) {
 	config = normalize(config)
 
-	endpoint = strings.Replace(strings.Replace(endpoint, "ws:", "http:", 1), "wss:", "https:", 1)
 	url, err := u.Parse(endpoint)
 	if err != nil {
 		return nil, ustr.Wrap(err, "uws")
 	}
-	rproxy, _ := config.Proxy(url)
+	switch url.Scheme {
+	case "ws", "http":
+		url.Scheme = "http"
+
+	case "wss", "https":
+		url.Scheme = "https"
+
+	default:
+		return nil, errors.New("uws: unsupported scheme")
+	}
+	rproxy, err := config.Proxy(url)
+	if err != nil {
+		return nil, ustr.Wrap(err, "uws")
+	}
 
 	request, err := http.NewRequest("GET", endpoint, http.NoBody)
 	if err != nil {
@@ -143,11 +155,13 @@ func Dial(endpoint, origin string, config *Config) (ws *Socket, err error) {
 	if tconn, ok := conn.(*net.TCPConn); ok {
 		if config.ReadBufferSize != 0 {
 			if err := tconn.SetReadBuffer(config.ReadBufferSize); err != nil {
+				conn.Close()
 				return nil, ustr.Wrap(err, "uws")
 			}
 		}
 		if config.WriteBufferSize != 0 {
 			if err := tconn.SetWriteBuffer(config.WriteBufferSize); err != nil {
+				conn.Close()
 				return nil, ustr.Wrap(err, "uws")
 			}
 		}
@@ -188,7 +202,7 @@ func Dial(endpoint, origin string, config *Config) (ws *Socket, err error) {
 		}
 		if user := rproxy.User; user != nil {
 			password, _ := user.Password()
-			request.SetBasicAuth(user.Username(), password)
+			request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user.Username()+":"+password)))
 		}
 
 		if err := conn.SetWriteDeadline(p.Now().Add(config.ConnectTimeout - time.Since(start))); err != nil {
@@ -239,7 +253,8 @@ func Dial(endpoint, origin string, config *Config) (ws *Socket, err error) {
 		conn.Close()
 		return nil, ustr.Wrap(err, "uws")
 	}
-	if response, err := http.ReadResponse(bufio.NewReader(conn), request); err == nil {
+	reader := bufio.NewReader(conn)
+	if response, err := http.ReadResponse(reader, request); err == nil {
 		skey, _ := base64.StdEncoding.DecodeString(response.Header.Get("Sec-WebSocket-Accept"))
 		ckey, path := sha1.Sum([]byte(nonce+UUID)), url.Path
 		if path == "" {
@@ -270,7 +285,7 @@ func Dial(endpoint, origin string, config *Config) (ws *Socket, err error) {
 		if config.OpenHandler != nil {
 			config.OpenHandler(ws)
 		}
-		go ws.receive(nil)
+		go ws.receive(reader)
 
 	} else {
 		conn.Close()
@@ -491,6 +506,12 @@ func (s *Socket) receive(buffered io.Reader) {
 		data, control, buffer []byte
 		err                   error
 	)
+
+	defer func() {
+		if r := recover(); r != nil {
+			s.Close(ERROR_INTERNAL)
+		}
+	}()
 
 	fin, opcode, bcontrol, size, mask, smask := byte(0), byte(0), false, -1, make([]byte, 4), 0
 	seen, code, dmode, dsize, doffset, dlast := p.Now(), 0, byte(0), 0, 0, false
@@ -737,6 +758,8 @@ func normalize(config *Config) *Config {
 	if config == nil {
 		config = &Config{}
 	}
+	value := *config
+	config = &value
 	if config.Proxy == nil {
 		config.Proxy = proxy
 	}

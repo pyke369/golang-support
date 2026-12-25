@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -59,13 +60,16 @@ func Touch(path string, extra ...string) error {
 func Read(path string, extra ...map[string]any) (lines []string, err error) {
 	var matcher *regexp.Regexp
 
-	flags, maxsize, options, capture, separator := os.O_RDONLY|O_NOFOLLOW, 4<<20, 0, false, ""
+	flags, maxsize, mode, options, capture, separator := os.O_RDONLY|O_NOFOLLOW, 4<<20, fs.ModePerm, 0, false, ""
 	if len(extra) > 0 {
 		if value, ok := extra[0]["follow"].(bool); ok && value {
 			flags &= ^O_NOFOLLOW
 		}
 		if value, ok := extra[0]["maxsize"].(int); ok && value > 0 {
 			maxsize = min(16<<20, max(0, value))
+		}
+		if value, ok := extra[0]["mode"].(int); ok && value != 0 {
+			mode = fs.FileMode(value)
 		}
 		if value, ok := extra[0]["options"].(string); ok {
 			options = ustr.Options(value)
@@ -87,9 +91,26 @@ func Read(path string, extra ...map[string]any) (lines []string, err error) {
 		return nil, ustr.Wrap(err, "file")
 	}
 	defer handle.Close()
-	reader, size := bufio.NewReader(io.LimitReader(handle, int64(maxsize))), 0
+
+	if mode != fs.ModePerm {
+		info, err := handle.Stat()
+		if err != nil {
+			return nil, ustr.Wrap(err, "file")
+		}
+		if info.Mode()&mode != 0 {
+			return nil, errors.New("file: invalid mode")
+		}
+	}
+
+	reader, size := bufio.NewReader(io.LimitReader(handle, int64(maxsize+1))), 0
 	for {
 		line, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return lines, ustr.Wrap(err, "file")
+		}
+		if size+len(line) > maxsize {
+			return nil, errors.New("file: size exceeded")
+		}
 		line = strings.TrimSuffix(line, "\n")
 		line = ustr.Transform(line, options)
 		if line == "" && options&ustr.OptionEmpty != 0 {
@@ -101,14 +122,14 @@ func Read(path string, extra ...map[string]any) (lines []string, err error) {
 		if matcher != nil {
 			captures := matcher.FindStringSubmatch(line)
 			if captures == nil {
+				if err != nil {
+					break
+				}
 				continue
 			}
 			if capture && len(captures) > 1 {
 				line = strings.Join(captures[1:], separator)
 			}
-		}
-		if size+len(line)+48 > maxsize {
-			return nil, errors.New("file: size exceeded")
 		}
 		lines = append(lines, line)
 		size += len(line) + 48
@@ -169,7 +190,7 @@ func Write(path string, lines []string, extra ...string) (err error) {
 		handle.Close()
 		return ustr.Wrap(err, "file")
 	}
-	if info.Mode()&0o177 != 0 {
+	if info.Mode()&0o177 != 0 && info.Mode().IsRegular() {
 		if err := handle.Chmod(0o600); err != nil {
 			handle.Close()
 			return ustr.Wrap(err, "file")
@@ -227,34 +248,36 @@ func Copy(source, target string, extra ...map[string]bool) (err error) {
 	if err != nil {
 		return ustr.Wrap(err, "file")
 	}
+	defer thandle.Close()
+
 	tinfo, err := thandle.Stat()
 	if err != nil {
-		thandle.Close()
 		return ustr.Wrap(err, "file")
+	}
+	if os.SameFile(sinfo, tinfo) {
+		return errors.New("file: source and target files are identical")
 	}
 	if tinfo.Mode().IsRegular() {
 		if err := thandle.Truncate(0); err != nil {
-			thandle.Close()
+			return ustr.Wrap(err, "file")
+		}
+		if err := thandle.Chmod(0o600); err != nil {
 			return ustr.Wrap(err, "file")
 		}
 	}
 
 	copied, err := io.Copy(thandle, shandle)
 	if err != nil {
-		thandle.Close()
 		return ustr.Wrap(err, "file")
 	}
 	if copied != ssize {
-		thandle.Close()
 		return errors.New("file: truncated copy")
 	}
 	if tinfo.Mode().IsRegular() {
 		if err := thandle.Truncate(copied); err != nil {
-			thandle.Close()
 			return ustr.Wrap(err, "file")
 		}
 		if err := thandle.Sync(); err != nil {
-			thandle.Close()
 			return ustr.Wrap(err, "file")
 		}
 	}
@@ -304,8 +327,11 @@ func Sum256(path string, extra ...bool) (sum string, size int64, err error) {
 	}
 	defer handle.Close()
 	info, err := handle.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil {
 		return "", 0, ustr.Wrap(err, "file")
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, errors.New("file: not regular")
 	}
 
 	hasher := sha256.New()

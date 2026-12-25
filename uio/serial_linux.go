@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -16,7 +17,8 @@ import (
 )
 
 var (
-	serialSpeeds = map[int]uint32{
+	serialMatcher = regexp.MustCompile(`^tty(S|USB|ACM|AMA)\d+$`)
+	serialSpeeds  = map[int]uint32{
 		1200:   unix.B1200,
 		2400:   unix.B2400,
 		4800:   unix.B4800,
@@ -79,14 +81,17 @@ func SerialProbe(path string) (active bool, err error) {
 func SerialDial(path string, speed int, bit, parity, stop byte, extra ...string) (conn *serial, err error) {
 	var info unix.Stat_t
 
-	root, err := unix.Open("/dev", 0, 0)
+	root, err := unix.Open("/dev", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, ustr.Wrap(err, "uio")
 	}
 	defer unix.Close(root)
 	path = strings.TrimPrefix(filepath.Clean(path), "/dev/")
+	if !serialMatcher.MatchString(path) {
+		return nil, errors.New("uio: invalid device name")
+	}
 
-	handle, err := unix.Openat(root, path, unix.O_RDWR|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
+	handle, err := unix.Openat(root, path, unix.O_RDWR|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, ustr.Wrap(err, "uio")
 	}

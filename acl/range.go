@@ -24,6 +24,7 @@ func Ranges(now time.Time, values []string) bool {
 	if len(values) == 0 {
 		return false
 	}
+
 	ranges := []timeRange{}
 	for _, path := range values {
 		entry := timeRange{times: [2]int{-1, -1}}
@@ -32,21 +33,21 @@ func Ranges(now time.Time, values []string) bool {
 				if captures[1] == "" && captures[3] == "" {
 					return false
 				}
-				lower, err1 := time.Parse("2006-01-02", captures[1])
-				upper, err2 := time.Parse("2006-01-02", captures[3])
+				lower, err1 := time.ParseInLocation("2006-01-02", captures[1], now.Location())
+				upper, err2 := time.ParseInLocation("2006-01-02", captures[3], now.Location())
 				if (captures[1] != "" && err1 != nil) || (captures[3] != "" && err2 != nil) {
 					return false
 				}
 
 				if captures[2] == "" {
-					entry.dates[0], entry.dates[1] = lower, lower.Add(24*time.Hour)
+					entry.dates[0], entry.dates[1] = lower, lower.AddDate(0, 0, 1)
 
 				} else {
 					if captures[1] != "" {
 						entry.dates[0] = lower
 					}
 					if captures[3] != "" {
-						entry.dates[1] = upper.Add(24 * time.Hour)
+						entry.dates[1] = upper.AddDate(0, 0, 1)
 					}
 				}
 

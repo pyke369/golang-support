@@ -3,12 +3,14 @@
 package process
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
+	u "os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -35,10 +37,31 @@ func Self() string {
 	return ""
 }
 
+type writer struct {
+	size    int
+	discard bool
+	buffer  bytes.Buffer
+}
+
+func (w *writer) Write(p []byte) (n int, err error) {
+	if w.discard {
+		return len(p), nil
+	}
+	if w.buffer.Len()+len(p) > w.size {
+		n, _ = w.buffer.Write(p[:w.size-w.buffer.Len()])
+		return n, ustr.Wrap(io.ErrShortWrite, "process")
+	}
+
+	return w.buffer.Write(p)
+}
+func (w *writer) Bytes() []byte {
+	return w.buffer.Bytes()
+}
+
 func Exec(command string, params []string, extra ...map[string]any) (out []string, cmd *exec.Cmd, err error) {
 	var (
 		matcher *regexp.Regexp
-		content []byte
+		writer  = &writer{size: 4 << 20}
 	)
 
 	if command = strings.TrimSpace(command); command == "" || !filepath.IsAbs(command) {
@@ -51,7 +74,13 @@ func Exec(command string, params []string, extra ...map[string]any) (out []strin
 			background = value
 		}
 		if value, ok := extra[0]["timeout"].(int); ok {
-			timeout = time.Duration(max(1, min(60, value))) * time.Second
+			timeout = time.Duration(max(1, min(600, value))) * time.Second
+		}
+		if value, ok := extra[0]["size"].(int); ok {
+			writer.size = max(4<<10, min(16<<20, value))
+		}
+		if value, ok := extra[0]["discard"].(bool); ok {
+			writer.discard = value
 		}
 	}
 	if background {
@@ -61,6 +90,9 @@ func Exec(command string, params []string, extra ...map[string]any) (out []strin
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		cmd = exec.CommandContext(ctx, command, params...)
+		cmd.Cancel = func() error {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
 	}
 	cmd.Env, cmd.WaitDelay, cmd.SysProcAttr = []string{}, time.Second, &unix.SysProcAttr{Setpgid: true}
 
@@ -88,13 +120,13 @@ func Exec(command string, params []string, extra ...map[string]any) (out []strin
 		}
 
 		if value, ok := extra[0]["dir"].(string); ok {
-			value, err := file.Abs(value)
-			if err != nil {
-				return nil, nil, ustr.Wrap(err, "process")
+			value, lerr := file.Abs(value)
+			if lerr != nil {
+				return nil, nil, ustr.Wrap(lerr, "process")
 			}
-			info, err := os.Stat(value)
-			if err != nil {
-				return nil, nil, ustr.Wrap(err, "process")
+			info, lerr := os.Stat(value)
+			if lerr != nil {
+				return nil, nil, ustr.Wrap(lerr, "process")
 			}
 			if !info.IsDir() {
 				return nil, nil, errors.New("process: invalid directory")
@@ -106,35 +138,48 @@ func Exec(command string, params []string, extra ...map[string]any) (out []strin
 			cmd.WaitDelay = time.Duration(max(1, min(10, value))) * time.Second
 		}
 
-		if value, ok := extra[0]["user"].(string); ok {
-			captures := userMatcher.FindStringSubmatch(value)
-			if captures == nil {
-				return nil, nil, errors.New("process: invalid user")
-			}
-			value, err := strconv.ParseUint(captures[1], 10, 32)
-			if err != nil {
-				return nil, nil, errors.New("process: invalid uid")
-			}
-			if user := int(value); user != os.Getuid() {
-				cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(user), Gid: uint32(os.Getgid())}
-			}
-			if captures[2] != "" {
-				value, err := strconv.ParseUint(captures[2], 10, 32)
-				if err != nil {
-					return nil, nil, errors.New("process: invalid gid")
+		if _, exists := extra[0]["user"]; exists {
+			if value, ok := extra[0]["user"].(string); ok {
+				captures := userMatcher.FindStringSubmatch(value)
+				if captures == nil {
+					return nil, nil, errors.New("process: invalid user")
 				}
-				if group := int(value); group != os.Getgid() {
-					if cmd.SysProcAttr.Credential == nil {
-						cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(os.Getuid())}
+
+				value, lerr := strconv.ParseUint(captures[1], 10, 32)
+				if lerr != nil {
+					return nil, nil, errors.New("process: invalid uid")
+				}
+				uid, gid := int(value), -1
+
+				if captures[2] != "" {
+					value, lerr := strconv.ParseUint(captures[2], 10, 32)
+					if lerr != nil {
+						return nil, nil, errors.New("process: invalid gid")
 					}
-					cmd.SysProcAttr.Credential.Gid = uint32(group)
+					gid = int(value)
+
+				} else {
+					user, lerr := u.LookupId(strconv.Itoa(uid))
+					if lerr != nil {
+						return nil, nil, errors.New("process: missing gid")
+					}
+					value, lerr := strconv.ParseUint(user.Gid, 10, 32)
+					if lerr != nil {
+						return nil, nil, errors.New("process: invalid gid")
+					}
+					gid = int(value)
 				}
+
+				cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+
+			} else {
+				return nil, nil, errors.New("process: invalid user")
 			}
 		}
 
 		if value, ok := extra[0]["caps"].([]string); ok {
-			if err := capabilities(cmd, value); err != nil {
-				return nil, nil, ustr.Wrap(err, "process")
+			if lerr := capabilities(cmd, value); lerr != nil {
+				return nil, nil, ustr.Wrap(lerr, "process")
 			}
 		}
 
@@ -165,48 +210,56 @@ func Exec(command string, params []string, extra ...map[string]any) (out []strin
 		return
 
 	case combined:
-		if content, err = cmd.CombinedOutput(); err != nil {
-			return nil, nil, ustr.Wrap(err, "process")
+		if cmd.Stdout == nil {
+			cmd.Stdout = writer
+		}
+		if cmd.Stderr == nil {
+			cmd.Stderr = writer
 		}
 
 	default:
-		if content, err = cmd.Output(); err != nil {
-			return nil, nil, ustr.Wrap(err, "process")
+		if cmd.Stdout == nil {
+			cmd.Stdout = writer
 		}
 	}
+
+	err = cmd.Run()
+	content := writer.Bytes()
 
 	if options&ustr.OptionJson != 0 {
 		var data any
 
-		if err := json.Unmarshal(content, &data); err != nil {
-			return nil, nil, ustr.Wrap(err, "process")
+		if lerr := json.Unmarshal(content, &data); lerr != nil {
+			return nil, nil, ustr.Wrap(lerr, "process")
 		}
-		content, err := json.MarshalIndent(data, "", "  ")
-		if err != nil {
-			return nil, nil, ustr.Wrap(err, "process")
+		content, lerr := json.MarshalIndent(data, "", "  ")
+		if lerr != nil {
+			return nil, nil, ustr.Wrap(lerr, "process")
 		}
-		return strings.Split(string(content), "\n"), nil, nil
+		return strings.Split(string(content), "\n"), nil, ustr.Wrap(err, "process")
 	}
 
-	for _, line := range strings.Split(strings.TrimRight(string(content), "\n"), "\n") {
-		line = ustr.Transform(line, options)
-		if line == "" && options&ustr.OptionEmpty != 0 {
-			continue
-		}
-		if matcher != nil {
-			captures := matcher.FindStringSubmatch(line)
-			if captures == nil {
+	if len(content) != 0 {
+		for _, line := range strings.Split(strings.TrimRight(string(content), "\n"), "\n") {
+			line = ustr.Transform(line, options)
+			if line == "" && options&ustr.OptionEmpty != 0 {
 				continue
 			}
-			if capture && len(captures) > 1 {
-				line = strings.Join(captures[1:], separator)
+			if matcher != nil {
+				captures := matcher.FindStringSubmatch(line)
+				if captures == nil {
+					continue
+				}
+				if capture && len(captures) > 1 {
+					line = strings.Join(captures[1:], separator)
+				}
 			}
-		}
-		out = append(out, line)
-		if len(out) != 0 && options&ustr.OptionFirst != 0 {
-			return out, nil, nil
+			out = append(out, line)
+			if len(out) != 0 && options&ustr.OptionFirst != 0 {
+				return out, nil, ustr.Wrap(err, "process")
+			}
 		}
 	}
 
-	return out, nil, nil
+	return out, nil, ustr.Wrap(err, "process")
 }

@@ -753,13 +753,13 @@ func (l *ULog) Log(now time.Time, severity int, in any) {
 		}
 		if l.syslogHandle != nil {
 			switch severity {
-			case LOG_ERR:
+			case LOG_ERR, LOG_CRIT, LOG_ALERT, LOG_EMERG:
 				l.syslogHandle.Err(string(l.content))
 
 			case LOG_WARNING:
 				l.syslogHandle.Warning(string(l.content))
 
-			case LOG_INFO:
+			case LOG_INFO, LOG_NOTICE:
 				l.syslogHandle.Info(string(l.content))
 
 			case LOG_DEBUG:
