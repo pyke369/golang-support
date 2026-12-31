@@ -131,7 +131,7 @@ func Int(in int, extra ...int) string {
 		} else {
 			out[0] = '-'
 			for index := 1; index <= usize-length; index++ {
-				out[index] = '0'
+				out[index] = pad
 			}
 			copy(out[usize-length+1:], value[1:])
 		}
