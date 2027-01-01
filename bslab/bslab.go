@@ -43,7 +43,7 @@ func New(extra ...map[string]any) *Arena {
 	a := &Arena{slabs: map[int]*slab{}}
 	a.slabs[0] = &slab{}
 	for size := uint(8); size <= 22; size++ {
-		a.slabs[1<<size] = &slab{max: (16 << 20) / (1 << size), queue: make(chan []byte, (16<<20)/(1<<size))}
+		a.slabs[1<<size] = &slab{max: (16 << 20) / (1 << size)}
 	}
 	if len(extra) > 0 {
 		if value, ok := extra[0]["name"].(string); ok {
@@ -58,6 +58,13 @@ func New(extra ...map[string]any) *Arena {
 		}
 		if value, ok := extra[0]["nozero"].(bool); ok {
 			a.nozero = value
+		}
+	}
+
+	// Size each queue after applying overrides. Slab zero only tracks fallback allocations.
+	for size, entry := range a.slabs {
+		if size != 0 {
+			entry.queue = make(chan []byte, entry.max)
 		}
 	}
 
